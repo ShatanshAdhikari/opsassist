@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { ApiError, api, errorMessage, type Me } from "./api";
 import { Assistant } from "./screens/Assistant";
-import { Integrations } from "./screens/Integrations";
+import { Integrations, type SignInResult } from "./screens/Integrations";
 import { Knowledge } from "./screens/Knowledge";
 import { Login } from "./screens/Login";
 
@@ -10,17 +10,26 @@ type Screen = "assistant" | "knowledge" | "integrations";
 
 const initialQuery = new URLSearchParams(window.location.search);
 
+/** Google's sign-in returns `?gmail=<code>` or `?calendar=<code>`. */
+function readSignInResult(query: URLSearchParams): SignInResult | null {
+  for (const product of ["gmail", "calendar"] as const) {
+    const code = query.get(product);
+    if (code) return { product, code };
+  }
+  return null;
+}
+
 export function App() {
   const [me, setMe] = useState<Me | null>(null);
   const [state, setState] = useState<"loading" | "anonymous" | "ready" | "error">("loading");
   const [error, setError] = useState<string | null>(null);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [screen, setScreen] = useState<Screen>(initialQuery.get("screen") === "integrations" ? "integrations" : "assistant");
-  const [signInResult] = useState(initialQuery.get("gmail"));
+  const [signInResult] = useState(() => readSignInResult(initialQuery));
 
   useEffect(() => {
     // Returning from Google. Tidy the address so a reload does not repeat the message.
-    if (initialQuery.has("gmail")) window.history.replaceState(null, "", window.location.pathname);
+    if (readSignInResult(initialQuery)) window.history.replaceState(null, "", window.location.pathname);
   }, []);
 
   const load = useCallback(async () => {

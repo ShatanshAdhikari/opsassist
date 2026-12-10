@@ -2,6 +2,154 @@
 
 Records what was verified, not what was intended. Newest first.
 
+## 2026-12-09: Calendar proven on real data, split planner model, model benchmark
+
+**What changed (uncommitted).**
+- `PLANNER_MODEL` (optional, same provider) chooses tools; unset, `LLM_MODEL` does both.
+  `PLANNER_OLLAMA_NUM_GPU` is its own GPU setting. `OLLAMA_KEEP_ALIVE` keeps models loaded.
+  Usage records and `grounding.planner_model` name the model of each step.
+- Calendar `events_list` description: leave `query` out unless the question names words; never
+  dates or "this week". Owner re-approved it.
+- Integrations card shows a changed tool's pending description (what approval accepts), not the
+  old one. Before, it showed the old text while approving the new.
+- Test file fixes: one unused variable, one formatting slip in `test_calendar.py` (Linux CI caught).
+- `.env`: `LLM_MODEL=qwen2.5:3b`, `OLLAMA_KEEP_ALIVE=30m` (was llama3.2:3b). Backup at
+  `%LOCALAPPDATA%\opsassist\env-backup-2026-12-09`.
+- Tried and reverted: an answer-prompt rule that an empty live result answers the question.
+  qwen then said "nothing matched" with 4 events in front of it.
+
+**Verified.** Linux (`python:3.13-slim`): ruff, format, mypy clean, 520 passed, RAG eval 0 leaks,
+before the split-model change. After it, on Windows: 222 unit, 31 planner integration, 42 Calendar
+tests passed; web 58 passed, lint and typecheck clean. Real Google Calendar connected and called;
+an app question answered all 4 test events correctly with qwen2.5:3b. Test events deleted.
+
+**Benchmark, Calendar** ("What meetings do I have this week?", 4 test events, cold/warm seconds):
+
+| Plans / answers | Total | Plan | Tool | Answer | Result |
+| --- | --- | --- | --- | --- | --- |
+| llama3.2 / llama3.2 | 9.1 / 3.8 | 6.0 / 1.9 | 0.6 | 1.0 / 0.8 | Wrong: query "this week", says none |
+| qwen / qwen | 9.2 / 5.5 | 5.0 / 1.7 | 0.6 | 2.7 | All 4, right times, clumsy wording |
+| qwen / llama3.2 | 15.1 / 16.4 | 3.3 / 4.8 | 0.6 | 10.6 / 9.8 | All 4; one run lost dates |
+| qwen / llama3 CPU | 61.9 / 33.2 | 4.1 / 1.6 | 0.6 | 55.8 / 30.5 | 3 of 4 (missed all-day) |
+| same, ctx 8k | 60.8 / 33.3 | 4.8 / 1.6 | 0.6 | 54.8 / 30.6 | Same as above |
+
+**Benchmark, Gmail** ("Summarize the emails I received this week that need a reply"; Gmail
+returned 10 conversations, 1 awaiting a reply). **Every pair failed:** qwen/qwen 8–12 s "could not
+find"; qwen/llama3.2 about 22 s, citations failed validation, excerpts shown; llama3.2/llama3.2
+invented query words ("awaits reply"), 0 matches, one run wrongly said none need a reply;
+qwen/llama3 CPU 165–193 s "could not find". The answer prompt was 3,450–4,030 tokens.
+
+**What reduces time.** Planning on the GPU (1.6–2 s against about 92 s for llama3 on CPU).
+Keeping models loaded (cold costs about 4 s on GPU, 29 s for llama3 on CPU). One model on the GPU:
+two 3B models appear to evict each other on 6 GB, so qwen/llama3.2 is 3 times slower than qwen
+alone (inferred from timings, Ollama log not checked). Smaller context for llama3: no change.
+
+**Not verified.** Split-model and keep-alive in the running app beyond a few questions. The
+pending-description card in a browser (nothing pending to show).
+
+**Gmail fix (same day).**
+- `render_search` groups conversations: A awaiting a reply, B unclear (mailing list), each with
+  up to 5 newest messages; C not awaiting a reply, newest message only, 150 characters. The answer
+  prompt fell from about 4,000 to about 2,500 tokens. The JSON for API callers is unchanged.
+- `gmail_query` also drops undocumented `is:`/`has:` values (`has:reply`), reply-state words
+  ("awaits reply", "unanswered") and commas between terms, and reports them as left out.
+- No tool description or schema changed, so no re-approval was needed.
+
+**Gmail benchmark after the fix** (the app's own counts for `is:unread newer_than:7d`: 1 awaiting,
+1 unclear, 8 not; for `in:inbox newer_than:7d`: 3, 1, 6):
+- qwen plans, llama3.2 answers: correct both runs ("1 needs a reply: Walmart Reviews", mailing
+  list unclear, rest automated), about 20 s. Same answer through the app's UI with the new `.env`.
+- qwen alone: one "could not find", one list of senders. Unreliable.
+- llama3.2 alone: search now runs after repair, but it said 4 awaiting where the count is 3 + 1
+  unclear. Wrong.
+- Smaller context (12k, 8k) did not let both models stay on the GPU: Ollama showed one loaded.
+
+**Decision.** `.env`: `LLM_MODEL=llama3.2:3b`, `PLANNER_MODEL=qwen2.5:3b`, `OLLAMA_KEEP_ALIVE=30m`.
+The only pair correct on both Calendar (all 4 events, 15–16 s) and Gmail (about 20 s).
+
+**Known limitations.** "Walmart Reviews" counts as awaiting a reply: the automated-sender check
+misses it, like OpePay before. Answers can still carry uncited sentences, which the screen flags.
+Each benchmark ran two or three times on one question per tool.
+
+## 2026-11-19: Read-only Google Calendar, and shared Google sign-in
+
+The owner asked to start Calendar. Design in ADR-0015 (proposed, not yet accepted).
+
+**What changed.**
+- **Shared Google code, no Gmail behaviour change.** `google_oauth.py` (PKCE, exchange, exact-scope
+  check, refresh, revoke, read-only GET client), `google_deps.py` (a `GoogleProduct` describing what
+  differs, connection loading), `google_connections.py` (was `gmail_connections.py`, now per product),
+  `html_text.py` (was inside the Gmail provider). `gmail_client.py` is gone. Gmail's URLs are the same.
+  Google's 403 "API not enabled" is now its own code, `api_not_enabled`.
+- **Calendar** (`calendar_provider.py`, `calendar_format.py`): its own connection and grant of only
+  `calendar.readonly`, owner-only like Gmail, server kind `google_calendar` (migration `0005`). One tool,
+  `calendar.events_list`: primary calendar, `start_date` (default today) and `days` (1 to 31), optional
+  `query`, up to 50 events. Ranges are computed in the calendar's time zone; recurring events are
+  expanded; cancelled ones dropped. The model gets a compact list with weekdays written out, and the
+  API keeps the JSON. Descriptions are reduced from HTML and cut to 1,000 characters (300 for the model).
+- The shared callback finds the product from the sign-in state; the redirect says `?calendar=<code>`.
+- External models need `EXTERNAL_MODEL_CALENDAR_APPROVED`, separate from mail
+  (`withheld_personal_kinds` in `assistant/service.py`).
+- New dependency `tzdata`: Windows has no time zone data for `zoneinfo`.
+- Web: one `GoogleConnectionCard` per product on Integrations, Gmail and Calendar.
+
+**Verified.** Gmail and the shared path, before any Calendar test: `test_gmail.py`, `test_planner.py`,
+`test_foundation.py`, `test_tools.py` and `tests/security` 169 passed (Windows, 13 min). New:
+`tests/integration/test_calendar.py` 21 passed (scope, refused grants, a Gmail state not usable for
+Calendar, unknown state, time zone conversion with +05:45, query, impossible dates, bad arguments never
+reaching Google, `api_not_enabled`, expired sign-in, other members and the workspace owner refused,
+disconnecting Calendar leaves Gmail working, admin removal revokes, a calendar provider refuses a Gmail
+token, no generic registration, compact events reach the model while invitation text stays out of
+planning, external-model approval). `tests/unit/test_calendar.py` 21 passed. Then all unit tests
+with `test_assistant.py`, `test_github.py` and `test_ingestion.py`: 330 passed (Windows, 8.5 min). Web 56 passed (6 new),
+typecheck and lint clean. Ruff, format and mypy clean.
+
+**Not verified.** Never run against real Google Calendar: response shapes are from Google's
+documentation. Not run on Linux. Not tried in the browser. The owner's running app does not have it:
+its venv lacks `tzdata`, its database is at `0004`, and the API runs older code.
+
+**Known limitations.**
+- Primary calendar only. Shared and team calendars, free/busy, and event details by ID are not built.
+- Without `tzdata` a named zone would fall back to UTC, and the output says so.
+- A second weekly reconnect in Testing mode, one per product.
+
+## 2026-11-19: Compact rendering for `gmail.thread_get`
+
+Follow-up from the PR #4 review. `thread_get` gave the model raw JSON: up to 30 messages of 6,000
+characters each, far over the 16,000-character tool context (`assistant_max_tool_context_chars`),
+so most of a long thread was cut before the model saw it, and without saying which part.
+
+**What changed.** `render_thread` in `integrations/gmail_format.py`, wired through the same
+`_finish` path as search, so it becomes `ToolOutput.model_text`. API callers still get the full JSON.
+- Messages oldest first, each with date, sender and the same marks as search (owner, automated,
+  mailing list, draft, unread, attachments), plus the reply state from code.
+- The newest 3 messages get up to 2,000 characters each, older ones 400, within a 10,000-character
+  body budget. Messages past the budget are counted ("N earlier messages not shown"), not dropped
+  silently. Cut bodies end in `[cut]`.
+- Quoted earlier mail is removed from each body: lines starting with `>`, and everything after an
+  "On ... wrote:" line. The message says "quoted earlier mail left out". Only the model's copy is
+  cut, since the earlier messages are shown in their own right.
+- Whitespace is collapsed in every field, as in search, so mail cannot forge a line of the layout.
+
+**Why this design.** Same reasoning as search (2026-11-17): a small local model reads a short plain
+layout far better than JSON. Newest first in priority because a reply answers the latest messages.
+
+**Tool description and schema unchanged**, so the tool stays approved; no re-approval is needed.
+
+**Verified.** Worst case, 30 messages of 6,000 characters: JSON 191,433 characters, rendering
+11,406. Unit tests: 7 new in `test_gmail_format.py` (layout, recent-versus-older room, budget and
+count, quote removal, forged lines, empty thread). Unit suite plus `tests/integration/test_gmail.py`:
+241 passed (Windows). Ruff, format and mypy clean.
+
+**Not verified.** Not tried on real mail or with a real model. Not run on Linux.
+
+**Known limitations.**
+- Quote detection is English only ("On ... wrote:"), and Outlook-style "From: ... Sent: ..." blocks
+  are not removed. They are cut by the length limits instead.
+- The compact search drops thread IDs, and ADR-0013 stops one tool result feeding another call, so
+  the planner can only call `thread_get` with an ID the person gives. Whether search should show
+  IDs is an open question for the owner.
+
 ## 2026-11-18: Assistant screen fixes and answer-quality fixes
 
 The owner reported two screen problems and asked for the answer problems to be looked at.

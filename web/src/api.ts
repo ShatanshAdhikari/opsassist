@@ -118,7 +118,10 @@ export interface Chunk {
   line_end: number | null;
 }
 
-export interface GmailStatus {
+/** Status of the caller's own Google connection, for one product. */
+export type GoogleProductKey = "gmail" | "calendar";
+
+export interface GoogleStatus {
   configured: boolean;
   connected: boolean;
   connection_id: string | null;
@@ -177,7 +180,7 @@ export interface ToolAdmin {
   pending_hash: string | null;
   /** Provider-declared and unreviewed. Shown as plain text only. */
   annotations?: Record<string, unknown>;
-  pending_definition?: { annotations?: Record<string, unknown> } | null;
+  pending_definition?: { annotations?: Record<string, unknown>; description?: unknown } | null;
 }
 
 export class ApiError extends Error {
@@ -244,11 +247,13 @@ export const api = {
   ask: (ws: string, id: string, question: string) =>
     request<{ user_message: Message; answer: Message }>(`/workspaces/${ws}/conversations/${id}/messages`, json("POST", { question })),
 
-  gmailStatus: (ws: string) => request<GmailStatus>(`/workspaces/${ws}/connections/gmail`),
-  authorizeGmail: (ws: string) => request<{ authorization_url: string }>(`/workspaces/${ws}/connections/gmail/authorize`, { method: "POST" }),
-  verifyGmail: (ws: string) => request<{ verified: boolean; code: string | null }>(`/workspaces/${ws}/connections/gmail/verify`, { method: "POST" }),
-  disconnectGmail: (ws: string, force: boolean) =>
-    request<{ revoked_at_provider: boolean }>(`/workspaces/${ws}/connections/gmail${force ? "?force=true" : ""}`, { method: "DELETE" }),
+  googleStatus: (ws: string, product: GoogleProductKey) => request<GoogleStatus>(`/workspaces/${ws}/connections/${product}`),
+  authorizeGoogle: (ws: string, product: GoogleProductKey) =>
+    request<{ authorization_url: string }>(`/workspaces/${ws}/connections/${product}/authorize`, { method: "POST" }),
+  verifyGoogle: (ws: string, product: GoogleProductKey) =>
+    request<{ verified: boolean; code: string | null }>(`/workspaces/${ws}/connections/${product}/verify`, { method: "POST" }),
+  disconnectGoogle: (ws: string, product: GoogleProductKey, force: boolean) =>
+    request<{ revoked_at_provider: boolean }>(`/workspaces/${ws}/connections/${product}${force ? "?force=true" : ""}`, { method: "DELETE" }),
   listConnections: (ws: string) => request<Connection[]>(`/workspaces/${ws}/connections`),
   createGitHub: (ws: string, body: NewGitHubConnection) =>
     request<{ connection: Connection; tool_server: ToolServer }>(`/workspaces/${ws}/connections/github`, json("POST", body)),

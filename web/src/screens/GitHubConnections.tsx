@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 
 import { api, errorMessage, type Connection, type ToolAdmin, type ToolServer } from "../api";
+import { ToolDescription } from "./ToolDescription";
 
 /** Fixed text per verification code, so nothing from GitHub is shown as a message. */
 const CHECK_TEXT: Record<string, string> = {
@@ -363,7 +364,7 @@ function ConnectionCard({ workspaceId, connection, server, tools, onChanged }: C
                 <li key={tool.id}>
                   <span className={`badge badge-${approved ? "good" : "neutral"}`}>{approved ? "Approved" : "Awaiting approval"}</span>{" "}
                   <strong>{tool.name}</strong>
-                  <p className="source-meta">{tool.description}</p>
+                  <ToolDescription tool={tool} />
                   {!approved &&
                     (isReadOnly(tool) ? (
                       <button type="button" className="secondary" disabled={busy} onClick={() => void approve([tool])}>

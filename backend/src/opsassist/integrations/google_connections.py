@@ -1,7 +1,8 @@
-"""Connect, reconnect and disconnect one person's mailbox.
+"""Connect, reconnect and disconnect one person's Google product, such as Gmail or Calendar.
 
-A mailbox belongs to whoever signed in to it. Nobody else in the workspace can use it, including
-admins: they can only review its tools and remove the connection.
+A connection belongs to whoever signed in. Nobody else in the workspace can use it, including
+admins: they can only review its tools and remove the connection (ADR-0014). Each product is its
+own connection with its own grant (ADR-0015), so `deps.product` decides which one this acts on.
 """
 
 from __future__ import annotations
@@ -24,22 +25,20 @@ from opsassist.errors import (
     ToolUnavailable,
 )
 from opsassist.identity.permissions import Permission, has_permission
-from opsassist.integrations.gmail_client import (
+from opsassist.integrations.google_deps import GoogleDeps, identify, new_api
+from opsassist.integrations.google_oauth import (
     AuthorizationFailed,
-    GmailApi,
-    GmailConnection,
+    GoogleConnection,
     authorization_url,
     exchange_code,
     new_http_client,
     new_pkce_pair,
     revoke,
 )
-from opsassist.integrations.gmail_provider import TOOLS, GmailDeps
 from opsassist.models import IntegrationConnection, Membership, OAuthState, Role, ToolServer, utcnow
-from opsassist.tools.base import ServerHealth, ServerKind, ToolProviderError
+from opsassist.tools.base import ServerHealth, ToolProviderError
 from opsassist.tools.registry import AdminActor, apply_discovery
 
-GMAIL = "gmail"
 _STATE_LIFETIME = timedelta(minutes=10)
 _OAUTH_TIMEOUT_SECONDS = 20.0
 
@@ -55,18 +54,30 @@ def _state_hash(state: str) -> str:
     return hashlib.sha256(state.encode()).hexdigest()
 
 
-def is_configured(deps: GmailDeps) -> bool:
+async def pending_provider(deps: GoogleDeps, state: str) -> str | None:
+    """Which product a sign-in state was started for. Google uses one callback for all of them.
+
+    Only reads, so a state for one product cannot be used up by looking it up for another.
+    """
+    async with global_scope(deps.session_factory) as session:
+        return await session.scalar(
+            select(OAuthState.provider).where(OAuthState.state_hash == _state_hash(state))
+        )
+
+
+def is_configured(deps: GoogleDeps) -> bool:
     settings = deps.settings
     return bool(settings.google_oauth_client_id and settings.google_oauth_client_secret)
 
 
 async def start_authorization(
-    deps: GmailDeps, *, user_id: uuid.UUID, workspace_id: uuid.UUID
+    deps: GoogleDeps, *, user_id: uuid.UUID, workspace_id: uuid.UUID
 ) -> str:
     """Return where to send this person's browser. The state ties the callback back to them."""
     if not is_configured(deps):
         raise ServiceUnavailable(
-            "Gmail is not configured. Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET."
+            f"{deps.product.label} is not configured."
+            " Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET."
         )
     deps.credentials.require_configured()
     state = secrets.token_urlsafe(32)
@@ -79,15 +90,17 @@ async def start_authorization(
                 state_hash=_state_hash(state),
                 user_id=user_id,
                 workspace_id=workspace_id,
-                provider=GMAIL,
+                provider=deps.product.provider,
                 code_verifier=verifier,
                 expires_at=now + _STATE_LIFETIME,
             )
         )
-    return authorization_url(deps.settings, state=state, challenge=challenge)
+    return authorization_url(
+        deps.settings, scope=deps.product.scope, state=state, challenge=challenge
+    )
 
 
-async def _consume_state(deps: GmailDeps, state: str, user_id: uuid.UUID) -> _PendingSignIn:
+async def _consume_state(deps: GoogleDeps, state: str, user_id: uuid.UUID) -> _PendingSignIn:
     """Single use. A state from someone else's browser is refused, which stops login CSRF.
 
     Checks happen after the transaction, so a refused state is still used up.
@@ -97,7 +110,10 @@ async def _consume_state(deps: GmailDeps, state: str, user_id: uuid.UUID) -> _Pe
         row = (
             await session.execute(
                 delete(OAuthState)
-                .where(OAuthState.state_hash == _state_hash(state), OAuthState.provider == GMAIL)
+                .where(
+                    OAuthState.state_hash == _state_hash(state),
+                    OAuthState.provider == deps.product.provider,
+                )
                 .returning(
                     OAuthState.user_id,
                     OAuthState.workspace_id,
@@ -124,7 +140,7 @@ async def _consume_state(deps: GmailDeps, state: str, user_id: uuid.UUID) -> _Pe
 
 
 async def complete_authorization(
-    deps: GmailDeps, *, state: str, code: str, user_id: uuid.UUID
+    deps: GoogleDeps, *, state: str, code: str, user_id: uuid.UUID
 ) -> None:
     pending = await _consume_state(deps, state, user_id)
     settings = deps.settings
@@ -132,16 +148,21 @@ async def complete_authorization(
         timeout_seconds=_OAUTH_TIMEOUT_SECONDS, transport=deps.transport
     ) as http:
         try:
-            granted = await exchange_code(http, settings, code=code, verifier=pending.code_verifier)
+            granted = await exchange_code(
+                http,
+                settings,
+                scope=deps.product.scope,
+                code=code,
+                verifier=pending.code_verifier,
+            )
         except ToolProviderError as exc:
             raise AuthorizationFailed("google_unavailable") from exc
         try:
-            # The address decides what counts as "from me", so read it from Gmail itself.
-            probe = GmailConnection(uuid.uuid4(), uuid.uuid4(), "", granted.refresh_token)
-            profile = await GmailApi(http, settings, deps.tokens, probe).check_authentication()
+            # Read the address from the product itself. For mail it decides what is "from me".
+            probe = GoogleConnection(uuid.uuid4(), uuid.uuid4(), "", granted.refresh_token)
+            address = await identify(new_api(deps, http, probe), deps.product)
             deps.tokens.invalidate(probe)
-            address = profile.get("emailAddress")
-            if not isinstance(address, str) or not address:
+            if not address:
                 raise AuthorizationFailed("google_unavailable")
             await _store(deps, pending, address, granted.refresh_token)
         except (AuthorizationFailed, ToolProviderError) as exc:
@@ -153,15 +174,16 @@ async def complete_authorization(
 
 
 async def _store(
-    deps: GmailDeps, pending: _PendingSignIn, address: str, refresh_token: str
+    deps: GoogleDeps, pending: _PendingSignIn, address: str, refresh_token: str
 ) -> None:
     workspace_id, user_id = pending.workspace_id, pending.user_id
+    product = deps.product
     actor = AdminActor(workspace_id, user_id)
     async with tenant_scope(deps.session_factory, workspace_id) as session:
         connection = await session.scalar(
             select(IntegrationConnection).where(
                 IntegrationConnection.owner_user_id == user_id,
-                IntegrationConnection.provider == GMAIL,
+                IntegrationConnection.provider == deps.product.provider,
             )
         )
         reconnected = connection is not None
@@ -185,7 +207,7 @@ async def _store(
                 server.last_error_code = None
                 server.last_checked_at = now
         else:
-            name = f"Gmail ({address})"
+            name = f"{product.label} ({address})"
             if await session.scalar(
                 select(IntegrationConnection.id).where(IntegrationConnection.name == name)
             ):
@@ -193,7 +215,7 @@ async def _store(
             connection = IntegrationConnection(
                 workspace_id=workspace_id,
                 owner_user_id=user_id,
-                provider=GMAIL,
+                provider=product.provider,
                 name=name,
                 config={"address": address},
                 credential_id=credential_id,
@@ -202,15 +224,15 @@ async def _store(
             )
             session.add(connection)
             await session.flush()
-            slug = GMAIL
+            slug = product.slug
             if await session.scalar(select(ToolServer.id).where(ToolServer.slug == slug)):
-                slug = f"{GMAIL}-{user_id.hex[:12]}"
+                slug = f"{product.slug}-{user_id.hex[:12]}"
             server = ToolServer(
                 workspace_id=workspace_id,
                 owner_user_id=user_id,
                 slug=slug,
                 name=name,
-                kind=ServerKind.GMAIL,
+                kind=product.kind,
                 connection_id=connection.id,
                 enabled=True,
                 health=ServerHealth.HEALTHY,
@@ -224,7 +246,7 @@ async def _store(
                 session,
                 actor,
                 server.id,
-                TOOLS.values(),
+                product.tools.values(),
                 max_schema_bytes=deps.settings.tool_max_schema_bytes,
             )
         record_event(
@@ -234,18 +256,18 @@ async def _store(
             actor_user_id=user_id,
             target_type="connection",
             target_id=connection.id,
-            metadata={"provider": GMAIL},
+            metadata={"provider": product.provider},
         )
 
 
 async def own_connection(
-    deps: GmailDeps, workspace_id: uuid.UUID, user_id: uuid.UUID
+    deps: GoogleDeps, workspace_id: uuid.UUID, user_id: uuid.UUID
 ) -> tuple[IntegrationConnection, ToolServer] | None:
     async with tenant_scope(deps.session_factory, workspace_id) as session:
         connection = await session.scalar(
             select(IntegrationConnection).where(
                 IntegrationConnection.owner_user_id == user_id,
-                IntegrationConnection.provider == GMAIL,
+                IntegrationConnection.provider == deps.product.provider,
             )
         )
         if connection is None:
@@ -259,7 +281,7 @@ async def own_connection(
 
 
 async def disconnect(
-    deps: GmailDeps,
+    deps: GoogleDeps,
     *,
     workspace_id: uuid.UUID,
     actor_user_id: uuid.UUID,
@@ -273,7 +295,7 @@ async def disconnect(
     """
     async with tenant_scope(deps.session_factory, workspace_id) as session:
         connection = await session.get(IntegrationConnection, connection_id)
-        if connection is None or connection.provider != GMAIL:
+        if connection is None or connection.provider != deps.product.provider:
             raise NotFound("Connection not found")
         token: str | None = None
         if connection.credential_id is not None:
@@ -310,7 +332,7 @@ async def disconnect(
             actor_user_id=actor_user_id,
             target_type="connection",
             target_id=connection_id,
-            metadata={"provider": GMAIL, "revoked_at_provider": revoked},
+            metadata={"provider": deps.product.provider, "revoked_at_provider": revoked},
         )
         await session.delete(connection)
     return revoked

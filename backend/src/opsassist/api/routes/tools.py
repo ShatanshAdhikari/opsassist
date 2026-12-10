@@ -36,8 +36,8 @@ class RegisterServerRequest(RequestBody):
     def _target_matches_kind(self) -> RegisterServerRequest:
         if self.kind is ServerKind.GITHUB:
             raise ValueError("GitHub servers are created through /connections/github")
-        if self.kind is ServerKind.GMAIL:
-            raise ValueError("Gmail servers are created by connecting a mailbox")
+        if self.kind in {ServerKind.GMAIL, ServerKind.GOOGLE_CALENDAR}:
+            raise ValueError("Google servers are created by connecting an account")
         needs_url = self.kind is ServerKind.MCP_HTTP
         if needs_url != (self.url is not None) or needs_url == (self.stdio_name is not None):
             raise ValueError("mcp_http takes url; mcp_stdio takes stdio_name")

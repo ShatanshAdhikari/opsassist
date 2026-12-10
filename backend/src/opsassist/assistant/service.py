@@ -41,6 +41,7 @@ from opsassist.assistant.prompts import (
 )
 from opsassist.assistant.tool_runner import ToolCallRecord, ToolEvidence, run_calls
 from opsassist.audit import record_event
+from opsassist.config import Settings
 from opsassist.container import Container
 from opsassist.db import tenant_scope
 from opsassist.errors import NotFound, ValidationFailed
@@ -61,7 +62,7 @@ from opsassist.models import (
     utcnow,
 )
 from opsassist.observability import get_logger, redact_secrets
-from opsassist.tools.base import InvocationStatus
+from opsassist.tools.base import InvocationStatus, ServerKind
 from opsassist.tools.gateway import ToolActor
 
 log = get_logger("opsassist.assistant")
@@ -86,6 +87,21 @@ class MessageView:
     content: str
     citations: list[dict[str, Any]]
     grounding: dict[str, Any] | None
+
+
+def withheld_personal_kinds(settings: Settings) -> frozenset[ServerKind]:
+    """Personal sources an external model may not see without their own approval.
+
+    A local model may see them all.
+    """
+    if not settings.uses_external_model:
+        return frozenset()
+    withheld = set()
+    if not settings.external_model_mail_approved:
+        withheld.add(ServerKind.GMAIL)
+    if not settings.external_model_calendar_approved:
+        withheld.add(ServerKind.GOOGLE_CALENDAR)
+    return frozenset(withheld)
 
 
 async def create_conversation(
@@ -306,6 +322,8 @@ def _excerpt_answer(evidence: list[Evidence], tool_evidence: list[ToolEvidence],
 class _Generation:
     result: GenerationResult
     latency_ms: float
+    provider: str
+    model: str
 
 
 class _QuestionBudget:
@@ -378,7 +396,7 @@ async def _plan_and_fetch(
     budget: _QuestionBudget,
 ) -> _LiveContext:
     """Skipped entirely when there is nothing to plan. A failure here never fails the question."""
-    llm = container.llm
+    llm = container.planning_llm
     settings = container.settings
     if llm is None or not (catalog.tools or previous_questions):
         return _LiveContext()
@@ -401,7 +419,7 @@ async def _plan_and_fetch(
                 json_output=True,
             )
         latency = (time.perf_counter() - started) * 1000
-        live.generations.append(_Generation(generation, latency))
+        live.generations.append(_Generation(generation, latency, llm.name, llm.model))
         budget.spend(PLANNER_SYSTEM_PROMPT + prompt, generation)
         plan = parse_plan(
             generation.text,
@@ -479,6 +497,7 @@ async def _answer(
         "stale_sources": sum(1 for item in evidence if item.stale),
         "notes": list(live.notes),
         "planner": live.planner,
+        "planner_model": container.planner_llm.model if container.planner_llm and llm else None,
         "search_query": live.search_query,
         "tool_calls": [record.as_json() for record in live.records],
     }
@@ -565,7 +584,9 @@ async def _generate_answer(
 
     valid = {marker(i) for i in range(len(evidence) + len(tools))}
     validated = validate_answer(generation.text, valid)
-    return _finalize(validated, evidence, tools, grounding, _Generation(generation, latency))
+    return _finalize(
+        validated, evidence, tools, grounding, _Generation(generation, latency, llm.name, llm.model)
+    )
 
 
 def _finalize(
@@ -702,8 +723,7 @@ async def ask(
                 session,
                 user_id,
                 max_chars=settings.planner_max_catalog_chars,
-                allow_mail=not settings.uses_external_model
-                or settings.external_model_mail_approved,
+                withheld_kinds=withheld_personal_kinds(settings),
             )
         now = utcnow()
         user_message = Message(
@@ -757,20 +777,19 @@ async def ask(
         generations = [*live.generations]
         if outcome.generation is not None:
             generations.append(outcome.generation)
-        if container.llm is not None:
-            for generation in generations:
-                session.add(
-                    UsageRecord(
-                        workspace_id=workspace_id,
-                        user_id=user_id,
-                        message_id=answer.id,
-                        provider=container.llm.name,
-                        model=container.llm.model,
-                        input_tokens=generation.result.input_tokens,
-                        output_tokens=generation.result.output_tokens,
-                        latency_ms=generation.latency_ms,
-                    )
+        for generation in generations:
+            session.add(
+                UsageRecord(
+                    workspace_id=workspace_id,
+                    user_id=user_id,
+                    message_id=answer.id,
+                    provider=generation.provider,
+                    model=generation.model,
+                    input_tokens=generation.result.input_tokens,
+                    output_tokens=generation.result.output_tokens,
+                    latency_ms=generation.latency_ms,
                 )
+            )
         record_event(
             session,
             "knowledge.query",

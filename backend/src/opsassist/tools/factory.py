@@ -8,7 +8,7 @@ from mcp import Client, StdioServerParameters
 
 from opsassist.config import Settings
 from opsassist.integrations.github_provider import GitHubDeps, GitHubToolProvider
-from opsassist.integrations.gmail_provider import GmailDeps, GmailToolProvider
+from opsassist.integrations.google_deps import GoogleDeps
 from opsassist.tools.base import ProviderBlocked, ServerConfig, ServerKind, ToolProvider
 from opsassist.tools.mcp_provider import CLIENT_INFO, McpToolProvider
 from opsassist.tools.url_policy import BlockedUrl, check_server_url
@@ -17,7 +17,10 @@ ProviderFactory = Callable[[ServerConfig], ToolProvider]
 
 
 def build_provider_factory(
-    settings: Settings, github: GitHubDeps | None = None, gmail: GmailDeps | None = None
+    settings: Settings,
+    github: GitHubDeps | None = None,
+    gmail: GoogleDeps | None = None,
+    calendar: GoogleDeps | None = None,
 ) -> ProviderFactory:
     allowed_hosts = frozenset(host.lower() for host in settings.tool_allowed_private_hosts)
 
@@ -31,10 +34,12 @@ def build_provider_factory(
             if github is None or server.connection_id is None:
                 raise ProviderBlocked()
             return GitHubToolProvider(github, server.workspace_id, server.connection_id)
-        if server.kind is ServerKind.GMAIL:
-            if gmail is None or server.connection_id is None:
+        google = {ServerKind.GMAIL: gmail, ServerKind.GOOGLE_CALENDAR: calendar}
+        if server.kind in google:
+            deps = google[server.kind]
+            if deps is None or server.connection_id is None:
                 raise ProviderBlocked()
-            return GmailToolProvider(gmail, server.workspace_id, server.connection_id)
+            return deps.product.make_provider(deps, server.workspace_id, server.connection_id)
         if server.kind is ServerKind.MCP_HTTP:
             if server.url is None:
                 raise ProviderBlocked()

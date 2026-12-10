@@ -25,6 +25,7 @@ class ServerKind(StrEnum):
     MCP_STDIO = "mcp_stdio"
     GITHUB = "github"
     GMAIL = "gmail"
+    GOOGLE_CALENDAR = "google_calendar"
 
 
 class ServerHealth(StrEnum):

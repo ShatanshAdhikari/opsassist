@@ -62,12 +62,14 @@ class OllamaLLMProvider:
         timeout: float,
         num_gpu: int | None = None,
         num_ctx: int = DEFAULT_NUM_CTX,
+        keep_alive: str | None = None,
     ) -> None:
         self.model = model
         self._url = f"{base_url.rstrip('/')}/api/chat"
         self._timeout = timeout
         self._num_gpu = num_gpu
         self._num_ctx = num_ctx
+        self._keep_alive = keep_alive
 
     async def generate(
         self, *, system: str, user: str, max_tokens: int, json_output: bool = False
@@ -94,6 +96,8 @@ class OllamaLLMProvider:
         }
         if json_output:
             payload["format"] = "json"
+        if self._keep_alive is not None:
+            payload["keep_alive"] = self._keep_alive
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 response = await client.post(self._url, json=payload)

@@ -84,6 +84,41 @@ async def test_every_step_is_recorded_without_content(
     assert [row.status for row in invocations] == ["succeeded"]
 
 
+async def test_separate_planner_model_plans_and_each_model_is_recorded(
+    harness: Harness, world: MockWorld, llm_harness: FakeLLM
+) -> None:
+    tenant, client, _base, _server = await _ready(harness, "echo")
+    planner = FakeLLM()
+    planner.model = "small-planner"
+    planner.plan = _plan(("echo", {"text": "hello"}))
+    harness.container.planner_llm = planner
+    llm_harness.plan = '{"calls": []}'  # would skip the tool if it planned
+    llm_harness.response = "The tool returned hello [S1]."
+    answer = await harness.ask(client, tenant.workspace_id, "what does echo say")
+
+    assert world.state.calls == ["echo"]
+    assert len(planner.plan_prompts) == 1 and not planner.prompts
+    assert not llm_harness.plan_prompts and len(llm_harness.prompts) == 1
+    assert answer["grounding"]["model"] == "fake-1"
+    assert answer["grounding"]["planner_model"] == "small-planner"
+    async with tenant_scope(harness.container.session_factory, tenant.workspace_id) as session:
+        usage = list(await session.scalars(select(UsageRecord)))
+    assert sorted(row.model for row in usage) == ["fake-1", "small-planner"]
+
+
+async def test_planner_model_is_unused_without_an_answering_model(
+    harness: Harness, world: MockWorld
+) -> None:
+    tenant, client, _base, _server = await _ready(harness, "echo")
+    planner = FakeLLM()
+    planner.plan = _plan(("echo", {"text": "hello"}))
+    harness.container.llm = None
+    harness.container.planner_llm = planner
+    await harness.ask(client, tenant.workspace_id, "what does echo say")
+    assert not planner.plan_prompts
+    assert world.state.calls == []
+
+
 async def test_documents_and_tools_answer_together_with_distinct_markers(
     harness: Harness, world: MockWorld, llm_harness: FakeLLM
 ) -> None:

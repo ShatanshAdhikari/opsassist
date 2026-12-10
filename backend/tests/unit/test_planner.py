@@ -22,8 +22,10 @@ from opsassist.assistant.planner import (
 from opsassist.assistant.prompts import HistoryTurn, build_user_prompt
 from opsassist.assistant.service import _QuestionBudget
 from opsassist.assistant.tool_runner import ToolEvidence, _fit_to_budget, run_calls
+from opsassist.config import Settings
 from opsassist.errors import ToolNotCallable, ToolUnavailable
 from opsassist.llm.base import GenerationResult, ProviderUnavailable
+from opsassist.llm.factory import build_llm_provider, build_planner_provider
 from opsassist.llm.ollama import OllamaLLMProvider
 from opsassist.models import Role
 from opsassist.tools.base import InvocationStatus, ToolOutput
@@ -294,6 +296,47 @@ async def test_ollama_sets_its_context_and_refuses_a_prompt_that_would_be_cut() 
             await provider.generate(system="s", user="x" * 500, max_tokens=5)
     assert len(sent) == 1, "the oversized prompt was never sent"
     assert sent[0]["options"]["num_ctx"] == 100
+
+
+@pytest.mark.parametrize(("keep_alive", "expected"), [(None, "absent"), ("30m", "30m")])
+async def test_ollama_sends_keep_alive_only_when_set(keep_alive: str | None, expected: str) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"message": {"content": "ok"}})
+
+    original = httpx.AsyncClient
+    transport = httpx.MockTransport(respond)
+    provider = OllamaLLMProvider("http://ollama.test", "m", 5.0, keep_alive=keep_alive)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            httpx, "AsyncClient", lambda **kwargs: original(transport=transport, **kwargs)
+        )
+        await provider.generate(system="s", user="u", max_tokens=5)
+    assert sent[0].get("keep_alive", "absent") == expected
+
+
+def test_planner_model_is_built_with_its_own_gpu_setting_and_only_when_set() -> None:
+    base: dict[str, Any] = {
+        "_env_file": None,
+        "environment": "test",
+        "database_url": "postgresql+asyncpg://u:p@localhost/db",
+        "llm_provider": "ollama",
+        "llm_model": "big",
+        "ollama_num_gpu": 0,
+    }
+    assert build_planner_provider(Settings(**base)) is None
+    planner = build_planner_provider(
+        Settings(**base, planner_model="small", ollama_keep_alive="30m")
+    )
+    assert isinstance(planner, OllamaLLMProvider)
+    assert planner.model == "small"
+    assert planner._num_gpu is None, "the answering model's CPU setting does not apply"
+    assert planner._keep_alive == "30m"
+    answering = build_llm_provider(Settings(**base))
+    assert isinstance(answering, OllamaLLMProvider)
+    assert (answering.model, answering._num_gpu) == ("big", 0)
 
 
 def test_budget_counts_estimates_when_a_provider_omits_tokens() -> None:

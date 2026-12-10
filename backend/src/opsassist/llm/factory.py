@@ -22,18 +22,30 @@ def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
 
 def build_llm_provider(settings: Settings) -> LLMProvider | None:
     """Return None for `extractive` mode, which answers with excerpts and no model."""
+    return _build(settings, settings.llm_model, settings.ollama_num_gpu)
+
+
+def build_planner_provider(settings: Settings) -> LLMProvider | None:
+    """The model that chooses tools. None means the answering model plans too."""
+    if settings.planner_model is None:
+        return None
+    return _build(settings, settings.planner_model, settings.planner_ollama_num_gpu)
+
+
+def _build(settings: Settings, model: str, num_gpu: int | None) -> LLMProvider | None:
     if settings.llm_provider == "ollama":
         return OllamaLLMProvider(
             settings.ollama_url,
-            settings.llm_model,
+            model,
             settings.llm_timeout_seconds,
-            settings.ollama_num_gpu,
+            num_gpu,
             settings.ollama_num_ctx,
+            settings.ollama_keep_alive,
         )
     if settings.llm_provider == "anthropic":
         api_key = settings.anthropic_api_key
         return AnthropicLLMProvider(
-            settings.llm_model,
+            model,
             api_key.get_secret_value() if api_key else None,
             settings.llm_timeout_seconds,
         )

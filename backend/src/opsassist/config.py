@@ -61,6 +61,14 @@ class Settings(BaseSettings):
     ollama_num_gpu: int | None = None
     # Context window in tokens. Ollama's own default is small and it truncates silently.
     ollama_num_ctx: int = 16_384
+    # How long Ollama keeps a model loaded after a call, such as "30m". Unset uses Ollama's
+    # default (5 minutes). Reloading a model costs seconds on the GPU and much more on the CPU.
+    ollama_keep_alive: str | None = None
+    # A separate, usually smaller, model that only chooses tools. Unset uses LLM_MODEL for both
+    # steps. Same provider as LLM_PROVIDER, so it adds no new place data is sent.
+    planner_model: str | None = None
+    # GPU layers for the planner model only. Unset lets Ollama decide; OLLAMA_NUM_GPU is not used.
+    planner_ollama_num_gpu: int | None = None
     anthropic_api_key: SecretStr | None = None
     external_model_data_approved: bool = False
 
@@ -111,7 +119,7 @@ class Settings(BaseSettings):
     github_api_url: str = "https://api.github.com"
     github_max_response_bytes: int = 10 * 1024 * 1024
 
-    # Gmail, read-only. docs/GMAIL_SETUP.md explains how to get the client.
+    # Gmail and Calendar, read-only, one OAuth client. docs/GMAIL_SETUP.md explains how to get it.
     google_oauth_client_id: str | None = None
     google_oauth_client_secret: SecretStr | None = None
     google_oauth_redirect_uri: str = "http://localhost:5173/api/v1/oauth/google/callback"
@@ -123,6 +131,10 @@ class Settings(BaseSettings):
     # Mail is more private than other sources, so sending it to an external model is its own
     # decision, on top of EXTERNAL_MODEL_DATA_APPROVED.
     external_model_mail_approved: bool = False
+    calendar_api_url: str = "https://www.googleapis.com"
+    calendar_max_response_bytes: int = 5 * 1024 * 1024
+    # Who meets whom and when is as private as mail, so it has its own decision too.
+    external_model_calendar_approved: bool = False
 
     @model_validator(mode="after")
     def _check_production_safety(self) -> Settings:

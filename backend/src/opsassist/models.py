@@ -439,6 +439,8 @@ class ToolServer(Base):
             "(kind = 'github' AND connection_id IS NOT NULL AND url IS NULL "
             "AND stdio_name IS NULL) OR "
             "(kind = 'gmail' AND connection_id IS NOT NULL AND url IS NULL "
+            "AND stdio_name IS NULL AND owner_user_id IS NOT NULL) OR "
+            "(kind = 'google_calendar' AND connection_id IS NOT NULL AND url IS NULL "
             "AND stdio_name IS NULL AND owner_user_id IS NOT NULL)",
             name="target_matches_kind",
         ),
