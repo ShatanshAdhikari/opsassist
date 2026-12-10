@@ -124,9 +124,17 @@ def _catalog_entry(tool: CatalogTool) -> str:
 
 
 async def load_catalog(
-    session: AsyncSession, user_id: uuid.UUID, *, max_chars: int, allow_mail: bool
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    *,
+    max_chars: int,
+    withheld_kinds: frozenset[ServerKind] = frozenset(),
 ) -> Catalog:
-    """Tools this person can call now. One that does not fit is left out and counted, not cut."""
+    """Tools this person can call now. One that does not fit is left out and counted, not cut.
+
+    `withheld_kinds` are never offered, such as mail when the model is external and nobody has
+    approved sending it mail.
+    """
     rows = await session.execute(
         select(ToolDefinition, ToolServer, IntegrationConnection)
         .join(ToolServer, ToolDefinition.server_id == ToolServer.id)
@@ -141,7 +149,7 @@ async def load_catalog(
             continue
         if not usable_by(server, user_id):
             continue
-        if server.kind == ServerKind.GMAIL and not allow_mail:
+        if server.kind in withheld_kinds:
             continue
         repositories = connection.config.get("repositories", ()) if connection else ()
         tool = CatalogTool(

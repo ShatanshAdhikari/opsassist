@@ -1,6 +1,7 @@
 # Architecture Decision Records
 
-Status of all, ADR-0001 to ADR-0014: **accepted by the project owner, 2026-11-18.** They were
+Status of ADR-0001 to ADR-0014: **accepted by the project owner, 2026-11-18.** ADR-0015: **proposed
+2026-11-19, not yet accepted.** They were
 proposed on 2026-11-03 and accepted provisionally so implementation could proceed.
 
 Acceptance does not remove the follow-ups each ADR records. In particular:
@@ -212,3 +213,29 @@ Connect-per-call stands, with a real server's network distance still unmeasured.
 private repository they could not open on GitHub, if an admin put it on the connection. It is
 documented in `GITHUB_SETUP.md`. **Add per-person checks before any workspace needs repositories
 with different audiences.** Accepted explicitly by the owner on 2026-11-18, with that limit.
+
+## ADR-0015: Google Calendar is its own connection, with its own grant
+
+Status: proposed 2026-11-19, waiting on the owner.
+
+**Decision.** Calendar is a separate personal connection from Gmail, with one grant for exactly
+`calendar.readonly`. It follows ADR-0014: one person's, enforced by a database constraint, the
+gateway, the catalog and stored answers. Both share the OAuth client, the callback URL and one sign-in
+implementation (`google_connections.py`), driven by a `GoogleProduct` description of what differs.
+The callback finds the product from the stored sign-in state. One tool, `calendar.events_list`, reads
+the primary calendar only. An external model needs `EXTERNAL_MODEL_CALENDAR_APPROVED`, separate from
+the mail approval.
+
+**Alternatives.**
+- Add the calendar scope to the Gmail grant: one sign-in instead of two, but revoking one would revoke
+  both, the exact-scope check that refuses broader grants would need a set per person, and a calendar
+  bug would hold mail access. Rejected.
+- Read every calendar the person can see: answers "when is my team free", but shared calendars hold
+  other people's schedules, which ADR-0014's one-person rule does not cover. Deferred until asked for.
+- A free/busy tool alongside events: useful, but events cover the same questions while the planner
+  cannot chain calls (ADR-0013). Deferred.
+
+**Consequences.** A person signs in twice, and in Testing mode reconnects each one weekly. The Gmail
+sign-in code moved without behaviour change, so Gmail's tests cover the shared path. Date ranges are
+worked out in code in the calendar's own time zone, which needs the `tzdata` package on Windows.
+Invitation text is untrusted, like mail: anyone can send an invitation.

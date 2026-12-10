@@ -17,14 +17,9 @@ import httpx
 import pytest
 
 from opsassist.config import Settings
-from opsassist.integrations.gmail_client import (
-    GMAIL_READONLY_SCOPE,
-    AccessTokens,
-    GmailApi,
-    GmailConnection,
-    new_http_client,
-)
-from opsassist.integrations.gmail_provider import thread_summary
+from opsassist.integrations.gmail_provider import GMAIL, GMAIL_READONLY_SCOPE, thread_summary
+from opsassist.integrations.google_deps import GoogleDeps, identify, new_api
+from opsassist.integrations.google_oauth import AccessTokens, GoogleConnection, new_http_client
 
 CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
 CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
@@ -50,14 +45,14 @@ def _settings() -> Settings:
 
 async def test_real_mailbox_reads_and_cannot_send() -> None:
     settings = _settings()
-    connection = GmailConnection(
+    connection = GoogleConnection(
         uuid.uuid4(), uuid.uuid4(), "", Path(TOKEN_FILE).read_text(encoding="utf-8").strip()
     )
     async with new_http_client(timeout_seconds=30, transport=None) as http:
-        tokens = AccessTokens()
-        api = GmailApi(http, settings, tokens, connection)
-        profile = await api.check_authentication()
-        address = profile["emailAddress"]
+        tokens = AccessTokens(GMAIL_READONLY_SCOPE)
+        deps = GoogleDeps(settings, None, None, GMAIL, tokens)  # type: ignore[arg-type]
+        api = new_api(deps, http, connection)
+        address = await identify(api, GMAIL)
 
         listed = await api.get("/gmail/v1/users/me/threads", {"maxResults": 3})
         count = 0

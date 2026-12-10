@@ -43,6 +43,41 @@ def test_known_operators_urls_and_plain_text_are_kept(query: str) -> None:
     assert result.dropped == ()
 
 
+@pytest.mark.parametrize(
+    ("query", "expected", "dropped"),
+    [
+        # Both written by llama3.2:3b on 2026-12-09.
+        ("in:inbox newer_than:7d awaits reply", "in:inbox newer_than:7d", ("awaits reply",)),
+        ("has:reply, newer_than:7d, in:inbox", "newer_than:7d in:inbox", ("has:reply",)),
+        ("is:unanswered from:ann", "from:ann", ("is:unanswered",)),
+        ("Needs a Response newer_than:3d", "newer_than:3d", ("Needs a Response",)),
+        ("unanswered in:inbox", "in:inbox", ("unanswered",)),
+    ],
+)
+def test_reply_state_terms_and_undocumented_values_are_dropped(
+    query: str, expected: str, dropped: tuple[str, ...]
+) -> None:
+    result = gmail_query(query)
+    assert result.text == expected
+    assert result.dropped == dropped
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "is:starred has:attachment",
+        "-is:read has:yellow-star",
+        "subject:reply from:ann",
+        "reply all etiquette",
+        "from:no-reply@example.test",
+    ],
+)
+def test_documented_values_and_ordinary_words_are_kept(query: str) -> None:
+    result = gmail_query(query)
+    assert result.text == query
+    assert result.dropped == ()
+
+
 def test_negated_unknown_operator_is_dropped_whole() -> None:
     result = gmail_query("-needs:reply from:ann")
     assert result.text == "from:ann"

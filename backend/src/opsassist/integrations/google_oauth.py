@@ -1,8 +1,9 @@
-"""Google sign-in and read-only Gmail HTTP access.
+"""Google sign-in and read-only Google API access, shared by Gmail and Calendar.
 
-Only `gmail.readonly` is ever requested, and a grant of anything else is refused. So a bug above
-this layer cannot send, delete or label mail with these tokens. Access tokens stay in memory. The
-refresh token goes in the encrypted credential store, and this module only receives it.
+Each product has its own grant with exactly one read-only scope, and a grant of anything else is
+refused, at sign-in and on every token refresh. So a bug above this layer cannot write with these
+tokens, and revoking one product leaves the other alone. Access tokens stay in memory. The refresh
+token goes in the encrypted credential store, and this module only receives it.
 """
 
 from __future__ import annotations
@@ -28,18 +29,24 @@ from opsassist.tools.base import (
     ReauthorizationRequired,
 )
 
-GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 _TOKEN_EARLY_REFRESH_SECONDS = 120
 _DEFAULT_RETRY_SECONDS = 60.0
 _RATE_LIMIT_REASONS = {"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded"}
+_API_DISABLED_REASONS = {"accessNotConfigured", "SERVICE_DISABLED"}
 
 
-class GmailNotFound(Exception):
-    """The thread does not exist in this mailbox."""
+class GoogleNotFound(Exception):
+    """The object does not exist for this account."""
 
 
-class GmailRejected(Exception):
-    """Gmail refused the request itself, for example a query it cannot parse."""
+class GoogleRejected(Exception):
+    """Google refused the request itself, for example a query it cannot parse."""
+
+
+class ApiNotEnabled(CredentialRejected):
+    """The API is switched off in the Google Cloud project that owns the OAuth client."""
+
+    code = "api_not_enabled"
 
 
 class AuthorizationFailed(Exception):
@@ -51,7 +58,7 @@ class AuthorizationFailed(Exception):
 
 
 @dataclass(frozen=True)
-class GmailConnection:
+class GoogleConnection:
     """Settings plus the decrypted refresh token. Lives in memory for one operation."""
 
     connection_id: Any
@@ -61,7 +68,7 @@ class GmailConnection:
 
     def __repr__(self) -> str:
         # Keeps the token out of tracebacks and debug output.
-        return f"GmailConnection(connection_id={self.connection_id})"
+        return f"GoogleConnection(connection_id={self.connection_id})"
 
 
 @dataclass(frozen=True)
@@ -87,13 +94,13 @@ def new_pkce_pair() -> tuple[str, str]:
     return verifier, base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 
 
-def authorization_url(settings: Settings, *, state: str, challenge: str) -> str:
+def authorization_url(settings: Settings, *, scope: str, state: str, challenge: str) -> str:
     """Offline access for a refresh token. Consent is forced, since Google omits one otherwise."""
     query = {
         "client_id": settings.google_oauth_client_id,
         "redirect_uri": settings.google_oauth_redirect_uri,
         "response_type": "code",
-        "scope": GMAIL_READONLY_SCOPE,
+        "scope": scope,
         "access_type": "offline",
         "prompt": "consent",
         "state": state,
@@ -130,7 +137,7 @@ async def _post_form(http: httpx.AsyncClient, url: str, data: dict[str, str]) ->
 
 
 async def exchange_code(
-    http: httpx.AsyncClient, settings: Settings, *, code: str, verifier: str
+    http: httpx.AsyncClient, settings: Settings, *, scope: str, code: str, verifier: str
 ) -> GrantedTokens:
     response = await _post_form(
         http,
@@ -149,7 +156,7 @@ async def exchange_code(
     refresh_token, access_token = body.get("refresh_token"), body.get("access_token")
     if not access_token:
         raise AuthorizationFailed("exchange_failed")
-    if set(str(body.get("scope", "")).split()) != {GMAIL_READONLY_SCOPE}:
+    if set(str(body.get("scope", "")).split()) != {scope}:
         # Narrower cannot work, and broader must not be kept. Give back what was granted.
         await revoke(http, settings, str(refresh_token or access_token))
         raise AuthorizationFailed("wrong_scope")
@@ -179,32 +186,37 @@ def _retry_after(response: httpx.Response) -> float:
     return float(value) if value.isdigit() else _DEFAULT_RETRY_SECONDS
 
 
+def _error_reasons(content: bytes) -> set[str]:
+    """Reasons from both of Google's error shapes: `errors[].reason` and `details[].reason`."""
+    try:
+        error = json.loads(content).get("error", {})
+        items = [*(error.get("errors") or []), *(error.get("details") or [])]
+        return {str(item.get("reason")) for item in items if isinstance(item, dict)}
+    except (ValueError, AttributeError):
+        return set()
+
+
 def _rate_limit(response: httpx.Response, content: bytes) -> ProviderRateLimited | None:
     if response.status_code == 429:
         return ProviderRateLimited(_retry_after(response))
-    if response.status_code != 403:
-        return None
-    try:
-        errors = json.loads(content).get("error", {}).get("errors", [])
-    except (ValueError, AttributeError):
-        return None
-    if any(item.get("reason") in _RATE_LIMIT_REASONS for item in errors):
+    if response.status_code == 403 and _error_reasons(content) & _RATE_LIMIT_REASONS:
         return ProviderRateLimited(_retry_after(response))
     return None
 
 
 class AccessTokens:
-    """In-memory cache of short-lived access tokens. They are never persisted."""
+    """In-memory cache of short-lived access tokens for one product. They are never persisted."""
 
-    def __init__(self) -> None:
+    def __init__(self, scope: str) -> None:
+        self.scope = scope
         self._tokens: dict[tuple[Any, Any], tuple[str, float]] = {}
 
     @staticmethod
-    def _key(connection: GmailConnection) -> tuple[Any, Any]:
+    def _key(connection: GoogleConnection) -> tuple[Any, Any]:
         # A new sign-in must not reuse a token from the old one.
         return (connection.connection_id, connection.credential_id)
 
-    def invalidate(self, connection: GmailConnection) -> None:
+    def invalidate(self, connection: GoogleConnection) -> None:
         self._tokens.pop(self._key(connection), None)
 
     def forget_connection(self, connection_id: Any) -> None:
@@ -212,19 +224,19 @@ class AccessTokens:
             del self._tokens[key]
 
     async def get(
-        self, http: httpx.AsyncClient, settings: Settings, connection: GmailConnection
+        self, http: httpx.AsyncClient, settings: Settings, connection: GoogleConnection
     ) -> str:
         key = self._key(connection)
         cached = self._tokens.get(key)
         if cached is not None and cached[1] > time.time():
             return cached[0]
-        token, expires_in = await _refresh(http, settings, connection)
+        token, expires_in = await _refresh(http, settings, connection, self.scope)
         self._tokens[key] = (token, time.time() + expires_in - _TOKEN_EARLY_REFRESH_SECONDS)
         return token
 
 
 async def _refresh(
-    http: httpx.AsyncClient, settings: Settings, connection: GmailConnection
+    http: httpx.AsyncClient, settings: Settings, connection: GoogleConnection, scope: str
 ) -> tuple[str, float]:
     response = await _post_form(
         http,
@@ -237,8 +249,8 @@ async def _refresh(
     )
     if response.status_code == 200:
         body = _parse_json(response.content)
-        scope = body.get("scope")
-        if scope is not None and set(str(scope).split()) != {GMAIL_READONLY_SCOPE}:
+        granted = body.get("scope")
+        if granted is not None and set(str(granted).split()) != {scope}:
             raise CredentialRejected()
         try:
             return str(body["access_token"]), float(body["expires_in"])
@@ -258,24 +270,25 @@ async def _refresh(
     raise CredentialRejected()
 
 
-class GmailApi:
-    """Authenticated GETs with error mapping and a response size limit."""
+class GoogleApi:
+    """Authenticated GETs against one Google API, with error mapping and a response size limit."""
 
     def __init__(
         self,
         http: httpx.AsyncClient,
         settings: Settings,
         tokens: AccessTokens,
-        connection: GmailConnection,
+        connection: GoogleConnection,
+        *,
+        base_url: str,
+        max_response_bytes: int,
     ) -> None:
         self._http = http
         self._settings = settings
         self._tokens = tokens
         self._connection = connection
-
-    async def check_authentication(self) -> dict[str, Any]:
-        profile: dict[str, Any] = await self.get("/gmail/v1/users/me/profile")
-        return profile
+        self._base_url = base_url
+        self._max_response_bytes = max_response_bytes
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         response, content = await self._send(path, params)
@@ -290,18 +303,20 @@ class GmailApi:
         if rate_limit := _rate_limit(response, content):
             raise rate_limit
         if response.status_code == 403:
+            if _error_reasons(content) & _API_DISABLED_REASONS:
+                raise ApiNotEnabled()
             raise CredentialRejected()
         if response.status_code == 404:
-            raise GmailNotFound()
+            raise GoogleNotFound()
         if response.status_code == 400:
-            raise GmailRejected()
+            raise GoogleRejected()
         if response.status_code >= 500:
             raise ProviderUnreachable()
         raise ProviderProtocolError()
 
     async def _send(self, path: str, params: dict[str, Any] | None) -> tuple[httpx.Response, bytes]:
         token = await self._tokens.get(self._http, self._settings, self._connection)
-        url = f"{self._settings.gmail_api_url}{path}"
+        url = f"{self._base_url}{path}"
         try:
             async with self._http.stream(
                 "GET", url, params=params, headers={"Authorization": f"Bearer {token}"}
@@ -309,7 +324,7 @@ class GmailApi:
                 content = bytearray()
                 async for chunk in response.aiter_bytes():
                     content.extend(chunk)
-                    if len(content) > self._settings.gmail_max_response_bytes:
+                    if len(content) > self._max_response_bytes:
                         raise ProviderProtocolError()
                 return response, bytes(content)
         except httpx.TimeoutException as exc:

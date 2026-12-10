@@ -17,7 +17,7 @@ from opsassist.errors import Conflict, ToolUnavailable
 from opsassist.identity.permissions import Permission
 from opsassist.integrations import connections as service
 from opsassist.integrations.github_provider import GitHubToolProvider
-from opsassist.integrations.gmail_connections import GMAIL, disconnect
+from opsassist.integrations.google_connections import disconnect
 from opsassist.models import IntegrationConnection
 from opsassist.tools.base import ToolProviderError
 from opsassist.tools.registry import AdminActor
@@ -172,15 +172,16 @@ async def delete_connection(
 ) -> None:
     """Removes our copy of the key and the tools. Uninstall the app on GitHub as well.
 
-    An admin may remove someone's mailbox connection, which revokes it at Google first.
+    An admin may remove someone's Gmail or Calendar connection, which revokes it at Google first.
     """
     actor = _admin(ctx)
     container = ctx.container
     async with ctx.tx() as session:
         provider = (await service.get_connection(session, connection_id)).provider
-    if provider == GMAIL:
+    google = {deps.product.provider: deps for deps in container.google_products().values()}
+    if provider in google:
         await disconnect(
-            container.gmail,
+            google[provider],
             workspace_id=ctx.workspace_id,
             actor_user_id=ctx.user.id,
             connection_id=connection_id,

@@ -20,8 +20,8 @@ from sqlalchemy import select, text
 from opsassist.container import build_container
 from opsassist.credentials.crypto import generate_key
 from opsassist.db import tenant_scope
-from opsassist.integrations.gmail_client import GMAIL_READONLY_SCOPE
-from opsassist.integrations.gmail_provider import GmailDeps
+from opsassist.integrations.gmail_provider import GMAIL, GMAIL_READONLY_SCOPE
+from opsassist.integrations.google_deps import GoogleDeps
 from opsassist.models import AuditEvent, Role, StoredCredential, ToolInvocation
 from opsassist.tools.factory import build_provider_factory
 from tests.conftest import FakeLLM, Harness, make_settings
@@ -168,10 +168,11 @@ async def gm(clean_database: None, tmp_path: Path, google: FakeGoogle) -> AsyncI
     )
     container = build_container(settings)
     transport = httpx.MockTransport(google.handler)
-    container.gmail = GmailDeps(
+    container.gmail = GoogleDeps(
         settings,
         container.session_factory,
         container.credentials,
+        GMAIL,
         container.gmail.tokens,
         transport,
     )

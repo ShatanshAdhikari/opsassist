@@ -245,6 +245,8 @@ class GroundingOut(BaseModel):
     stale_sources: int = 0
     notes: list[str] = []
     planner: Literal["not_run", "ran", "failed"] = "not_run"
+    # Set when a separate model chose the tools.
+    planner_model: str | None = None
     search_query: str | None = None
     tool_calls: list[ToolCallOut] = []
 

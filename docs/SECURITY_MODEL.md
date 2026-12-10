@@ -140,6 +140,7 @@ Gmail specifically (tested against a fake Google only, see `PROGRESS.md`):
 - [built] Email is untrusted data: it never reaches planning, HTML is reduced to text and never rendered, and attachments are listed but not downloaded.
 - [built] Disconnecting revokes at Google first. If Google cannot confirm, the connection stays unless forced, and the result says so.
 - [built] An external model is not offered a mailbox without `EXTERNAL_MODEL_MAIL_APPROVED`.
+- [built] Google Calendar follows every rule above with its own grant of only `calendar.readonly` (ADR-0015): owner-only, exact scope checked at sign-in and refresh, PKCE and single-use state, invitations treated as untrusted, and its own `EXTERNAL_MODEL_CALENDAR_APPROVED`. A calendar provider refuses to load any connection that is not a calendar's, so one product's token cannot be used by the other. Only the primary calendar is read.
 
 Known gaps:
 

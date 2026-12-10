@@ -9,7 +9,6 @@ here and never rendered. Whether a thread awaits a reply is worked out in code, 
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
 import json
@@ -18,35 +17,28 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from email.utils import parseaddr
-from html.parser import HTMLParser
 from typing import Any
 
-import httpx
-
-from opsassist.config import Settings
-from opsassist.credentials.crypto import CredentialDecryptError
-from opsassist.credentials.store import CredentialStore
-from opsassist.db import SessionFactory, tenant_scope
-from opsassist.integrations.gmail_client import (
-    AccessTokens,
-    GmailApi,
-    GmailConnection,
-    GmailNotFound,
-    GmailRejected,
-    new_http_client,
-)
-from opsassist.integrations.gmail_format import render_search
+from opsassist.integrations.gmail_format import render_search, render_thread
 from opsassist.integrations.gmail_signals import AUTOMATION_HEADERS, sender_kind
-from opsassist.models import IntegrationConnection
+from opsassist.integrations.google_deps import GoogleDeps, GoogleProduct, with_api
+from opsassist.integrations.google_oauth import (
+    GoogleApi,
+    GoogleConnection,
+    GoogleNotFound,
+    GoogleRejected,
+)
+from opsassist.integrations.html_text import html_to_text
 from opsassist.observability import redact_secrets, redact_tree
 from opsassist.tools.base import (
-    CredentialRejected,
     DefinitionChanged,
-    ProviderTimeout,
+    ServerKind,
     ToolDescriptor,
     ToolMissing,
     ToolOutput,
 )
+
+GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 
 _SEARCH_DEFAULT_THREADS = 5
 _SEARCH_MAX_THREADS = 10
@@ -57,8 +49,6 @@ _MAX_MESSAGES_PER_THREAD = 30
 _MAX_ATTACHMENTS_LISTED = 20
 _HEADERS = ("from", "to", "cc", "subject", "date", *AUTOMATION_HEADERS)
 _READ_ONLY = {"read_only_hint": True, "destructive_hint": False, "open_world_hint": True}
-_SKIPPED_HTML = {"script", "style", "head", "title", "template"}
-_BLOCK_HTML = {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "blockquote", "table"}
 
 _WEEKS = re.compile(r"\b(newer_than|older_than):(\d{1,4})w\b", re.IGNORECASE)
 
@@ -72,7 +62,27 @@ _GMAIL_OPERATORS = frozenset(
     }
 )  # fmt: skip
 # An operator token: name:value, optionally negated, not part of a URL such as https://.
-_OPERATOR = re.compile(r"(?<![\w/:.])-?([A-Za-z_]+):(?!//)\S+")
+_OPERATOR = re.compile(r"(?<![\w/:.])-?([A-Za-z_]+):(?!//)(\S+)")
+# The values Gmail documents for is: and has:. Others, such as has:reply, match nothing.
+_IS_VALUES = frozenset({"important", "starred", "unread", "read", "snoozed", "muted", "chat"})
+_HAS_VALUES = frozenset(
+    {
+        "attachment", "drive", "document", "spreadsheet", "presentation", "youtube",
+        "userlabels", "nouserlabels", "yellow-star", "orange-star", "red-star", "purple-star",
+        "blue-star", "green-star", "red-bang", "orange-guillemet", "yellow-bang", "green-check",
+        "blue-info", "purple-question",
+    }
+)  # fmt: skip
+_CHECKED_VALUES = {"is": _IS_VALUES, "has": _HAS_VALUES}
+# Reply state is computed in code, so words asking for it only narrow Gmail's text search to
+# mail containing them. llama3.2:3b wrote "in:inbox newer_than:7d awaits reply" (2026-12-09).
+_REPLY_WORDS = re.compile(
+    r"(?<![\w:])(?:(?:await(?:s|ing)?|need(?:s|ing)?|requir(?:es|ing)|pending)\s+(?:an?\s+)?"
+    r"(?:reply|replies|response|responses|answer)|unanswered|unreplied)(?![\w:])",
+    re.IGNORECASE,
+)
+# Commas between terms, as in "has:reply, newer_than:7d", become part of the value otherwise.
+_TRAILING_COMMA = re.compile(r",+(?=\s|$)")
 
 
 @dataclass(frozen=True)
@@ -87,19 +97,28 @@ def gmail_query(query: str) -> GmailQuery:
     Gmail never rejects a bad query. It treats an unknown operator such as awaits:reply as text,
     and newer_than:1w as matching nothing, so the search returns no mail and the answer reads as
     "nothing needs a reply". Small models write both (qwen2.5:3b and llama3.2:3b, 2026-11-18).
-    Weeks become days, and unknown operators are dropped and reported in the result, so the person
-    can see the search that ran. Reply state is computed here, not by Gmail, so nothing is lost.
+    Weeks become days. Unknown operators, undocumented is: and has: values, and words asking
+    for reply state are dropped and reported in the result, so the person can see the search
+    that ran. Reply state is computed here, not by Gmail, so nothing is lost.
     """
     dropped: list[str] = []
 
     def keep_known(match: re.Match[str]) -> str:
-        if match.group(1).lower() in _GMAIL_OPERATORS:
+        name = match.group(1).lower()
+        allowed = _CHECKED_VALUES.get(name)
+        if name in _GMAIL_OPERATORS and (allowed is None or match.group(2).lower() in allowed):
             return match.group(0)
         dropped.append(match.group(0))
         return ""
 
-    text = _WEEKS.sub(lambda m: f"{m.group(1)}:{int(m.group(2)) * 7}d", query)
-    text = " ".join(_OPERATOR.sub(keep_known, text).split())
+    def drop_words(match: re.Match[str]) -> str:
+        dropped.append(match.group(0))
+        return ""
+
+    text = _TRAILING_COMMA.sub("", query)
+    text = _WEEKS.sub(lambda m: f"{m.group(1)}:{int(m.group(2)) * 7}d", text)
+    text = _OPERATOR.sub(keep_known, text)
+    text = " ".join(_REPLY_WORDS.sub(drop_words, text).split())
     return GmailQuery(text, tuple(dropped))
 
 
@@ -143,37 +162,6 @@ TOOLS: dict[str, ToolDescriptor] = {
         ),
     )
 }
-
-
-class _TextExtractor(HTMLParser):
-    """Keeps text only. Links, images and scripts do not survive, so nothing can fire later."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.parts: list[str] = []
-        self._skipping = 0
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in _SKIPPED_HTML:
-            self._skipping += 1
-        elif tag in _BLOCK_HTML:
-            self.parts.append("\n")
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in _SKIPPED_HTML and self._skipping:
-            self._skipping -= 1
-
-    def handle_data(self, data: str) -> None:
-        if not self._skipping:
-            self.parts.append(data)
-
-
-def html_to_text(html: str) -> str:
-    extractor = _TextExtractor()
-    extractor.feed(html)
-    extractor.close()
-    lines = (" ".join(line.split()) for line in "".join(extractor.parts).splitlines())
-    return "\n".join(line for line in lines if line)
 
 
 def _decode_body(data: str) -> str:
@@ -292,37 +280,8 @@ class _ToolRefusal(Exception):
     """A tool-level answer written by this module, safe to return to the caller."""
 
 
-@dataclass(frozen=True)
-class GmailDeps:
-    settings: Settings
-    session_factory: SessionFactory
-    credentials: CredentialStore
-    tokens: AccessTokens
-    transport: httpx.AsyncBaseTransport | None = None
-
-
-async def load_connection(
-    deps: GmailDeps, workspace_id: uuid.UUID, connection_id: uuid.UUID
-) -> GmailConnection:
-    """Read settings and decrypt the token for one operation. A deleted connection fails here."""
-    async with tenant_scope(deps.session_factory, workspace_id) as session:
-        row = await session.get(IntegrationConnection, connection_id)
-        if row is None or row.credential_id is None:
-            raise CredentialRejected()
-        try:
-            secret = await deps.credentials.get(session, row.credential_id)
-        except CredentialDecryptError as exc:
-            raise CredentialRejected() from exc
-        return GmailConnection(
-            connection_id=row.id,
-            credential_id=row.credential_id,
-            address=str(row.config["address"]),
-            refresh_token=str(secret["refresh_token"]),
-        )
-
-
 class GmailToolProvider:
-    def __init__(self, deps: GmailDeps, workspace_id: uuid.UUID, connection_id: uuid.UUID) -> None:
+    def __init__(self, deps: GoogleDeps, workspace_id: uuid.UUID, connection_id: uuid.UUID) -> None:
         self._deps = deps
         self._workspace_id = workspace_id
         self._connection_id = connection_id
@@ -334,8 +293,8 @@ class GmailToolProvider:
     async def verify(self, *, timeout_seconds: float) -> None:
         """Prove the sign-in still works, by reading the mailbox profile."""
 
-        async def check(api: GmailApi, _connection: GmailConnection) -> None:
-            await api.check_authentication()
+        async def check(api: GoogleApi, _connection: GoogleConnection) -> None:
+            await api.get(GMAIL.identity_path)
 
         await self._with_api(check, timeout_seconds)
 
@@ -353,20 +312,20 @@ class GmailToolProvider:
         if descriptor.definition_hash != expected_hash:
             raise DefinitionChanged(descriptor)
 
-        async def run(api: GmailApi, connection: GmailConnection) -> ToolOutput:
+        async def run(api: GoogleApi, connection: GoogleConnection) -> ToolOutput:
             try:
                 if name == "threads_search":
                     return await self._threads_search(api, connection, arguments)
                 return await self._thread_get(api, connection, arguments)
             except _ToolRefusal as exc:
                 return ToolOutput(text=str(exc), structured=None, is_error=True)
-            except GmailNotFound:
+            except GoogleNotFound:
                 return ToolOutput(
                     text="Gmail reports no such conversation in this mailbox.",
                     structured=None,
                     is_error=True,
                 )
-            except GmailRejected:
+            except GoogleRejected:
                 return ToolOutput(
                     text="Gmail could not process this request.", structured=None, is_error=True
                 )
@@ -375,20 +334,12 @@ class GmailToolProvider:
 
     async def _with_api[T](
         self,
-        operation: Callable[[GmailApi, GmailConnection], Awaitable[T]],
+        operation: Callable[[GoogleApi, GoogleConnection], Awaitable[T]],
         timeout_seconds: float,
     ) -> T:
-        deps = self._deps
-        connection = await load_connection(deps, self._workspace_id, self._connection_id)
-        try:
-            async with (
-                asyncio.timeout(timeout_seconds),
-                new_http_client(timeout_seconds=timeout_seconds, transport=deps.transport) as http,
-            ):
-                api = GmailApi(http, deps.settings, deps.tokens, connection)
-                return await operation(api, connection)
-        except TimeoutError as exc:
-            raise ProviderTimeout() from exc
+        return await with_api(
+            self._deps, self._workspace_id, self._connection_id, operation, timeout_seconds
+        )
 
     def _finish(
         self,
@@ -421,7 +372,7 @@ class GmailToolProvider:
         return ToolOutput(text=encoded[:max_chars], structured=None, is_error=False, truncated=True)
 
     async def _threads_search(
-        self, api: GmailApi, connection: GmailConnection, arguments: dict[str, Any]
+        self, api: GoogleApi, connection: GoogleConnection, arguments: dict[str, Any]
     ) -> ToolOutput:
         query = gmail_query(arguments["query"])
         listed = await api.get(
@@ -435,7 +386,7 @@ class GmailToolProvider:
         for item in listed.get("threads") or []:
             try:
                 full = await api.get(f"/gmail/v1/users/me/threads/{item['id']}", {"format": "full"})
-            except GmailNotFound:
+            except GoogleNotFound:
                 # Deleted between the two requests. It is no longer in the mailbox.
                 continue
             threads.append(thread_summary(full, connection.address, body_chars=_SEARCH_BODY_CHARS))
@@ -452,10 +403,29 @@ class GmailToolProvider:
         return self._finish(f"{len(threads)} conversations returned.", data, render_search)
 
     async def _thread_get(
-        self, api: GmailApi, connection: GmailConnection, arguments: dict[str, Any]
+        self, api: GoogleApi, connection: GoogleConnection, arguments: dict[str, Any]
     ) -> ToolOutput:
         full = await api.get(
             f"/gmail/v1/users/me/threads/{arguments['thread_id']}", {"format": "full"}
         )
         summary = thread_summary(full, connection.address, body_chars=_THREAD_BODY_CHARS)
-        return self._finish(f"{summary['message_count']} messages returned.", summary)
+        return self._finish(
+            f"{summary['message_count']} messages returned.", summary, render_thread
+        )
+
+
+GMAIL = GoogleProduct(
+    provider="gmail",
+    label="Gmail",
+    kind=ServerKind.GMAIL,
+    slug="gmail",
+    scope=GMAIL_READONLY_SCOPE,
+    api_url=lambda settings: settings.gmail_api_url,
+    max_response_bytes=lambda settings: settings.gmail_max_response_bytes,
+    identity_path="/gmail/v1/users/me/profile",
+    identity_field="emailAddress",
+    tools=TOOLS,
+    make_provider=lambda deps, workspace_id, connection_id: GmailToolProvider(
+        deps, workspace_id, connection_id
+    ),
+)

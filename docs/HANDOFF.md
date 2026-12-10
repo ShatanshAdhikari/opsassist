@@ -1,58 +1,59 @@
 # Handoff
 
-Written 2026-11-04, updated 2026-11-05 and 2026-11-17 (evening). Start here when resuming. This is a
+Written 2026-11-04, updated 2026-11-05, 2026-11-17, 2026-11-18, 2026-11-19 and 2026-12-09 (end of session). Start here when resuming. This is a
 snapshot, so check it against `git status`, `git log` and `gh pr list` before relying on it. The full
 requirements are in `CLAUDE.md`, and verified results are in `docs/PROGRESS.md`.
 
 ## Resume here
 
-**Session ended 2026-11-17 evening**, with the owner asking to close VS Code. PR #3 and PR #4 are
-merged, and local `main` is `07ecb25`, clean apart from this handoff update, which is **uncommitted on
-`main`**. Commit it on a branch only when the owner asks.
+**2026-12-09 (end of session).** Everything below went into one PR, merged at the owner's
+request (see Git). Details and benchmark tables in `docs/PROGRESS.md`.
+- Calendar works on real data: owner enabled the scope, connected, approved `events_list` (twice:
+  its description changed). Gmail reconnected 2026-12-09, so expect re-auth from about 2026-12-16.
+- New: `PLANNER_MODEL`, `PLANNER_OLLAMA_NUM_GPU`, `OLLAMA_KEEP_ALIVE`; pending tool description
+  shown on Integrations.
+- **App runs split models: `PLANNER_MODEL=qwen2.5:3b` chooses tools, `LLM_MODEL=llama3.2:3b`
+  answers, keep-alive 30m.** Only pair correct on both Calendar (15–16 s) and Gmail (about 20 s).
+  The two swap on the 6 GB GPU; smaller contexts did not help. To undo: remove `PLANNER_MODEL`,
+  restart the API only (`--no-sync`). `.env` backup: `%LOCALAPPDATA%\opsassist\env-backup-2026-12-09`
+  (holds the old llama3.2-only setup).
+- **Gmail fixed for reply questions:** search output grouped into awaiting / unclear / other (others
+  brief), and query repair drops `has:reply`, "awaits reply" and similar. No re-approval needed.
+  Still open: "Walmart Reviews" counted as awaiting a reply (automated-sender check misses it).
+- Benchmark test events created in the owner's Calendar through their Chrome were all deleted (in
+  Google's trash for 30 days). Google offered a New York time zone; declined.
+- Benchmark scripts are in the session scratchpad only, not the repo.
 
-**The app was left running, and should survive VS Code closing.** The API, worker and web were started
-with `Win32_Process.Create` (as `scripts/start-opsassist.ps1` does), so they are outside VS Code's
-process tree. Not verified after the close: check `curl http://localhost:8000/readyz` and
-`http://localhost:5173` first. Docker Desktop, the `db` container and Ollama (CPU) were left running.
-The worker process still predates the PR #4 merge. That does not matter for mail, because the
-assistant runs in the API, but restart it before relying on new worker code.
+**Open items for the next session.**
+1. **ADR-0015** (Calendar) still awaits the owner's accept or reject.
+2. **Automated-sender misses:** "Walmart Reviews" (2026-12-09) and OpePay "You earned 4 points"
+   (2026-11-18) were counted as awaiting a reply. `gmail_signals.py` needs their headers; ask the owner.
+3. **Gmail sign-in lasts 7 days** (Testing mode), reconnected 2026-12-09. Expect
+   `reauthorization_required` from about 2026-12-16. Calendar is a separate sign-in with the same limit.
+4. **PR #6 in the browser:** switching tabs mid-answer still not reported by the owner.
+5. Then the next work below: scheduled tracking.
 
-1. **Ask the mail question again** to try the automated-sender check on real mail: "Summarize the
-   emails I received this week that need a reply." The last run (before the check) named all 5
-   threads correctly but said the Codecademy and LinkedIn notifications need a reply. They should now
-   show as automated, not awaiting a reply. Record the result in `docs/PROGRESS.md`.
-2. **Gmail sign-in lasts 7 days** (Testing mode). The owner reconnected it on 2026-11-17, so expect
-   `reauthorization_required` from about 2026-11-24. Reconnect on the Integrations screen.
-3. Then the next work below: the `thread_get` compact rendering, then Calendar.
+**Model setup:** see the bullet above. Older option, llama3 on CPU for everything: `LLM_MODEL=llama3`,
+`OLLAMA_NUM_GPU=0`, no `PLANNER_MODEL`; about 3 minutes per mail answer.
 
-**2026-11-18:** the owner accepted ADR-0001 to ADR-0014, ADR-0012 included. `qwen2.5:3b` and
-`llama3.2:3b` were pulled and run on the planner eval: both work on the GPU, with no garbling, at
-about 1 s per plan, but neither is clearly a better planner than llama3. See `docs/PROGRESS.md`.
+### This session's events (2026-11-18)
 
-**The app now runs `llama3.2:3b` on the GPU** (`.env`: `LLM_MODEL=llama3.2:3b`, `OLLAMA_NUM_GPU`
-commented out). qwen2.5:3b planned well but could not write the mail answer. Both small models wrote
-Gmail queries that match nothing (`newer_than:1w`, `awaits:reply`), so `gmail_query` now rewrites
-weeks as days and drops unknown operators. The mail question then took 14.8 s and gave a usable but
-sloppy answer: it miscounted, and "You earned 4 points" was marked awaiting a reply. Open: who sent
-that, and whether the automated-sender check should have caught it. Offered and not agreed: plan with
-a small model, answer with llama3 on CPU. To go back to llama3, set `LLM_MODEL=llama3` and
-`OLLAMA_NUM_GPU=0`.
-
-### This session's events (2026-11-17)
-
-- **Restart and a 500.** Ollama and the `db` container had stopped. The API, worker and web were then
-  started with `Start-Process` from the assistant's shell, which Windows ended with it about a minute
-  later, mid answer, so the owner saw a 500. Fixed by `scripts/start-opsassist.ps1`.
-- **First real PR answer:** cited PR #3 from a live `github.pulls_list` call, with a fetch time.
-- **Mail took four attempts and two code changes.** Expired Gmail token (owner reconnected), then two
-  time limits, then llama3 reading 5,000 tokens of JSON and answering "not found". The compact
-  rendering cut the prompt to 1,735 tokens and gave the first real mail answer in 3 min 20 s. Details
-  in `docs/PROGRESS.md`.
-- **Local `.env` additions for CPU:** `LLM_TIMEOUT_SECONDS=600` and `ASSISTANT_MAX_SECONDS=900`. Not in
-  `.env.example`. Without them, mail answers time out.
-- **PR #3 merged** (`6975065`). **PR #4 merged** (`07ecb25`): compact Gmail search result for the
-  model, automated-sender and mailing-list detection, the start script, and the docs. It was reviewed
-  with 5 inline comments, all fixed in `4a53704` and resolved. CI passed on the final commit.
+- **ADRs 0001 to 0014 accepted** by the owner, ADR-0012 included, with its limit.
+- **Small models.** Pulled `qwen2.5:3b` and `llama3.2:3b` (free, about 2 GB each). Planner eval:
+  both 12 of 12 valid JSON, 7 to 9 of 12 exact tools, about 1 s per plan on GPU. The GPU loaded every
+  layer and nothing garbled, so llama3's garbling is likely from partial offload.
+- **Five real mail attempts.** qwen wrote `newer_than:1w`, which Gmail does not accept, so it matched
+  nothing. After a fix, the tool was refused until the owner re-approved it, because the description
+  changed. Then qwen found the mail but answered only "Inference: [S1]". llama3.2:3b wrote the
+  invented operator `awaits:reply`. After a second fix it answered in 14.8 s.
+- **PR #5 merged** (`8ed862e`): `gmail_query` rewrites weeks as days and drops undocumented
+  operators, and the result shows the query Gmail ran. Docs: ADRs, eval, mail attempts.
+- **PR #6 merged** (`750fa5c`). The Assistant stays mounted while hidden, so switching tabs keeps a
+  question in progress; the server always finished them. Unanswered questions show "still being
+  answered" and are checked until answered or 20 minutes pass. Answers no longer land in another
+  conversation. A suggestion click focuses the box, so Enter sends. The compact search states reply
+  counts, and a not-found answer with a citation counts as not found. CI passed on both PRs.
+- The owner approved merging #5 and #6 explicitly. Ask again before merging the next PR.
 
 ## Where things stand
 
@@ -69,18 +70,18 @@ Integrations screen. All of this is on `main`.
 | Planner, conversation context | On `main` (PR #3) | Real GitHub, llama3 on CPU, browser test |
 | Read-only Gmail, Integrations screen | On `main` (PR #3) | Real mail answered 2026-11-17 |
 | GitHub connection screen | On `main` (PR #3) | Real PR question answered 2026-11-17 |
-| Compact Gmail search, sender kinds | On `main` (PR #4) | Compact result on real mail. Sender kinds not yet tried on real mail |
-| Calendar, scheduled tracking, approvals | Not started | |
+| Compact Gmail search, sender kinds | On `main` (PR #4) | Real mail 2026-11-18. One likely automated sender still marked awaiting a reply |
+| Gmail query repair for small models | On `main` (PR #5) | Real mail, llama3.2:3b, 2026-11-18 |
+| Assistant keeps questions across tabs, Enter after suggestions, reply counts | On `main` (PR #6) | Unit and component tests. Not yet tried in the browser |
+| Read-only Google Calendar | Uncommitted, 2026-11-19 | Fake Google only |
+| Scheduled tracking, approvals | Not started | |
 
 ### Git
 
 - Repo: <https://github.com/ShatanshAdhikari/opsassist>. **Public**, by the owner's choice.
-- PRs #1 to #4 were merged into `main` at the owner's request, all as merge commits. No PR is open.
-- `feat/tool-layer`, `feat/github-readonly`, `feat/planner` and `feat/gmail-compact-results` were
-  left in place, and can be deleted.
-- The owner asked for PR #4 to be reviewed with inline comments, fixed, resolved and merged in one go.
-  That approval was for PR #4 only: ask again before merging the next one.
-- Merging did not settle ADR-0012 or prove real GitHub behaviour: see the decisions below.
+- PRs #1 to #7 were merged into `main` at the owner's request, all as merge commits. No PR is open.
+- All merged branches were deleted on 2026-11-18, locally and on GitHub. Only `main` remains.
+- Each merge needs the owner's approval for that PR. Approval for one never covers the next.
 - **Attribution rule from the owner: no AI assistant named in commits, branches or PRs,** including
   co-author trailers and footers, whatever a tool's default suggests.
 - **History cleanup is done** (2026-11-05, run by the owner). Remote `main` is `0663432`, and no
@@ -108,11 +109,10 @@ and passes. Set `GITHUB_TEST_APP_ID`, `_INSTALLATION_ID`, `_PRIVATE_KEY_FILE` an
    connected. `tests/integration/test_gmail_live.py` is optional.
 4. ADRs 0001 to 0014: accepted 2026-11-18. ADR-0013's limit stands: one tool result cannot feed
    another call, to keep injected content away from tools.
-5. **Stronger model.** llama3 chose the exact tools in 7 of 12 cases, and takes about 6 minutes per
-   question on CPU. **Decided 2026-11-05: free only, no money spent on this project.** Paid external
-   models are out, so the Anthropic adapter stays unused. The GPU test on 0.40.15 failed, so llama3
-   stays on CPU. Answers now take about 3 minutes, planning about 80 seconds. Free smaller models such
-   as `llama3.2:3b` or `qwen2.5:3b` are faster, but likely weaker at choosing tools.
+5. **Model.** **Free only, decided 2026-11-05.** Since 2026-11-18 the app runs `llama3.2:3b` on the
+   GPU, at about 15 s per mail answer. It plans well enough with the query repair, but writes sloppy
+   answers. llama3 on CPU writes better ones in about 3 minutes. Not decided: whether to split
+   planning and answering between the two.
 
 Open product decisions are also listed in `docs/IMPLEMENTATION_PLAN.md`.
 
@@ -120,19 +120,19 @@ Open product decisions are also listed in `docs/IMPLEMENTATION_PLAN.md`.
 
 1. Done: live GitHub test run, and the one wrong test fixed.
 2. Done, in PR #3: planner and conversation context.
-3. Done 2026-11-17: Gmail and GitHub each proven with a real question. PR #4 made mail answerable on
-   CPU. Still to try: the sender kinds on real mail (see "Resume here").
-4. Compact rendering for `gmail.thread_get` (follow-up below).
-5. Calendar, read-only. Personal, like Gmail (ADR-0014), and can share the Google sign-in code.
+3. Done 2026-11-17 and 2026-11-18: Gmail and GitHub each proven with a real question, on llama3 and
+   then llama3.2:3b. Still open: the sender check for "You earned 4 points" (see "Resume here").
+4. Written 2026-11-19, uncommitted: compact rendering for `gmail.thread_get`.
+5. Written 2026-11-19, uncommitted: Calendar, read-only (ADR-0015).
 6. Scheduled tracking: re-discovery, sync, rules such as "unanswered for 3 days", digest.
 7. Phase 4 approvals. **Re-evaluate Temporal first** (ADR-0003). Write tools stay refused by
    `not_callable_reason` in `tools/registry.py` until then.
 
 Screens are also missing: general tool review (MCP servers), members, audit, grants.
 
-Follow-up from the PR #4 review: `gmail.thread_get` still gives the model raw JSON, up to 30
-messages of 6,000 characters each. It needs a compact rendering like search's
-(`integrations/gmail_format.py`) before it is usable on CPU.
+Follow-up from the PR #4 review, `gmail.thread_get` compact rendering: written 2026-11-19 (see
+`docs/PROGRESS.md`). Open question from it: compact search drops thread IDs, so the planner can call
+`thread_get` only with an ID the person gives.
 
 ## Running it
 
@@ -185,23 +185,26 @@ Linux is far faster and matches production: mount `backend` read-only into `pyth
 - **The app may be stopped.** Servers in VS Code terminals end when VS Code closes. Servers started by
   `scripts/start-opsassist.ps1` or `Win32_Process.Create` should not, but a reboot or sign-out ends
   them all, and neither Docker Desktop nor Ollama starts at sign-in. Check before asking questions.
-- **Dev database is at `0004`**, with 1 user, 1 workspace, 0 documents, and Gmail and GitHub
+- **Dev database is at `0005`** (applied 2026-12-09, owner `venv` synced with `tzdata`), with 1 user, 1 workspace, 0 documents, and Gmail and GitHub
   connections. The owner knows their password. None is recorded, and there is no reset flow.
-- `.env` is complete for this branch: Ollama, the Google client, `CREDENTIAL_KEYS`/`k1`, and
-  `OLLAMA_NUM_GPU=0`. Losing `CREDENTIAL_KEYS` makes the stored GitHub key and Gmail token unreadable.
+- `.env` is complete: Ollama with `PLANNER_MODEL=qwen2.5:3b` and `LLM_MODEL=llama3.2:3b` on the GPU, the Google client and
+  `CREDENTIAL_KEYS`/`k1`. Losing `CREDENTIAL_KEYS` makes the stored GitHub key and Gmail token unreadable.
 - **Ollama is the Windows app** (`%LOCALAPPDATA%\Programs\Ollama`), not Docker, and it does not start
   at sign-in. Check it first whenever answers fail fast with "no plan could be made" or "semantic
-  search was unavailable". Version 0.40.15, models `llama3` and `nomic-embed-text`.
+  search was unavailable". Version 0.40.15, models `llama3`, `llama3.2:3b`, `qwen2.5:3b` and
+  `nomic-embed-text`. Start it detached with `Invoke-CimMethod Win32_Process Create` on
+  `ollama app.exe`.
 - **After any backend change, restart the API.** uvicorn runs without `--reload`. The web dev server
   reloads by itself.
 - **The owner has accepted the GitHub key sitting in the repo root as `key.pem`.** It is gitignored. Do
   not raise it again.
 - **llama3 output garbled on this GPU (RTX 2060, 6 GB) under Ollama 0.30.4.** `OLLAMA_NUM_GPU=0` keeps
   it on CPU: clean. Measured 2026-11-17: about 3 minutes per answer, planning 80 seconds. Retested on 0.40.15
-  (2026-11-16): CUDA still garbles, Vulkan misspells names. If model output looks wrong, suspect
-  this before the prompt.
+  (2026-11-16): CUDA still garbles, Vulkan misspells names. 3B models load fully on the GPU and
+  were clean in every run on 2026-11-18, so partial offload is the likely cause. If an 8B model's
+  output looks wrong on the GPU, suspect this before the prompt.
 - `xuno-discovery-pg` is another project's container on port 5434. Leave it alone.
-- Installed by this project: `uv` (pip --user), `nomic-embed-text`, Playwright Chromium, Docker image
+- Installed by this project: `uv` (pip --user), `nomic-embed-text`, `llama3.2:3b`, `qwen2.5:3b`, Playwright Chromium, Docker image
   `python:3.13-slim`. `web/node_modules` sits in OneDrive and should be excluded from sync.
 - **`gh` has two accounts.** `ShatanshAdhikari` is active and owns the repo, with `workflow` scope
   added. `shatansh-stack` is the other. Check with `gh api user --jq .login` before creating anything.
